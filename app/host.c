@@ -20,7 +20,8 @@
  *   projopen SLOT                    the project in slot 1..3 opened (as Setup's LOAD)
  *   projdump FILE                    the open project as JSON (tracks, patterns' steps, scenes, song: for tools on the
  *                                    computer; tests/host/projdump_test.sh)
- *   kvel T PAT S SOUND VEL, loop T PAT FROM TO, patclear T PAT, stepclear T PAT S   (what such a tool writes a project by)
+ *   vel T PAT S VEL, kvel T PAT S SOUND VEL, loop T PAT FROM TO, patclear T PAT, stepclear T PAT S   (what such a tool
+ *                                    writes a project by, beside pat, notes, hits, chance and nudge)
  *   cores N                      the second core on (1) or off (0): its job then runs in place
  *   passkey N                    a Bluetooth pairing waits for code N (the header shows it; -1 none)
  *   samples FILE                 the user sample bank from FILE (an image from tools/loom_samples.py build), as an
@@ -1279,6 +1280,12 @@ static int song_cmd(const char *cmd)
                 host_die("chance: no lane or room", w[5]);
         } else
             st->cond = (uint8_t)k;
+    } else if (!strcmp(cmd, "vel")) {               /* vel T PAT S VEL: a step's velocity (a kit step's: every sound
+                                                     * without its own) */
+        step_t *st = step_or_die(pat_or_die(w[1], w[2]), w[3]);
+        if (n < 5)
+            host_die("vel T PAT S VEL", "");
+        st->vel = (uint8_t)clampi(atoi(w[4]), 1, 127);
     } else if (!strcmp(cmd, "kvel")) {              /* kvel T PAT S SOUND VEL: a kit sound's own velocity on a step (as
                                                      * held step + KNOB 2 with the sound picked; the step's own: none) */
         step_t *st = step_or_die(pat_or_die(w[1], w[2]), w[3]);
@@ -1555,6 +1562,8 @@ static void proj_dump(const char *path)
         fprintf(f, "],\"mute\":[");
         for (t = 0; t < NTRK; t++)
             fprintf(f, "%s%d", t ? "," : "", sc->mute >> t & 1);
+        fprintf(f, "],\"aux_pats\":[%d,%d],\"aux_mute\":[%d,%d", (sc->pat[AUX_BRAIN] < NPATT ? sc->pat[AUX_BRAIN] : 0) + 1,
+                (sc->pat[AUX_PUNCH] < NPATT ? sc->pat[AUX_PUNCH] : 0) + 1, sc->mute >> AUX_BRAIN & 1, sc->mute >> AUX_PUNCH & 1);
         fprintf(f, "],\"kmute\":[");
         for (k = 0; k < NKITM; k++)
             fprintf(f, "%s%u", k ? "," : "", (unsigned)sc->kmute[k]);
