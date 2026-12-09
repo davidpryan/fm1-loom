@@ -1,0 +1,55 @@
+# projdump and projopen (the simulator's, for tools on the computer: StemLab's Ableton Live converter), with the
+# commands a converter writes a project by: kvel (a kit sound's own velocity), loop, patclear, stepclear; and bpm kept
+# by a save right after it. tests/host/projdump_test.sh reads the JSON this leaves in the output directory.
+wait 300
+projnew
+wait 60
+bpm 96.0
+pat 1 1 16
+hits 1 1 1 x...x...x...x...
+hits 1 1 2 ....x.......X...
+hits 1 1 3 x.x.g.x.x.x.x.xx
+vel 1 1 5 110
+kvel 1 1 5 3 45
+expect kvel1.1.5.3 45
+kvel 1 1 5 1 100
+expect kvel1.1.5.1 100
+chance 1 1 16 75 3
+pat 1 2 32
+hits 1 2 1 x.......x.......x.......x..x....
+loop 1 2 1 16
+preset 2 round_sub knit
+pat 2 1 16 1
+notes 2 1 1 2 100 36
+notes 2 1 5 0.5 90 36 48
+notes 2 1 9 4 110 39
+nudge 2 1 5 6
+chance 2 1 9 50
+trick 2 1 1 multiply 3
+pat 3 1 8 4
+notes 3 1 1 4 100 60 64 67
+notes 3 1 5 4 100 62 65 69 72
+pat 3 2 12 h 80
+notes 3 2 1 1 100 72
+# a pattern written, then taken back: patclear leaves its length, stepclear takes one step
+pat 4 1 16
+notes 4 1 1 1 100 60
+notes 4 1 2 1 100 62
+lock 4 1 1 e1 30
+stepclear 4 1 2
+pat 4 2 16
+notes 4 2 1 1 100 60
+lock 4 2 1 e1 30
+patclear 4 2
+scenedef 1 1 1 1
+scenedef 2 2 1 2
+scenedef 2 2 1 2 1 1 1 1 1 3 2
+scenemute 2 ..x......x
+scenedef 3 1 1 1
+song 1:4 2:4 3:2
+projsave 2 CONVTEST
+wait 150
+reboot
+wait 300
+projopen 2
+projdump out:projdump.json
