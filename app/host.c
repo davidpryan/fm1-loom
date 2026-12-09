@@ -17,6 +17,10 @@
  *   projnew                      a new project (Setup's NEW PROJECT)
  *   projsave SLOT [NAME]         the project saved into slot SLOT (1..3), named NAME ('_' for a space) if given
  *   storesave FILE, storeload FILE   the simulated flash's store to a file, and back (an old build's projects)
+ *   projopen SLOT                    the project in slot 1..3 opened (as Setup's LOAD)
+ *   projdump FILE                    the open project as JSON (tracks, patterns' steps, scenes, song: for tools on the
+ *                                    computer; tests/host/projdump_test.sh)
+ *   kvel T PAT S SOUND VEL, loop T PAT FROM TO, patclear T PAT, stepclear T PAT S   (what such a tool writes a project by)
  *   cores N                      the second core on (1) or off (0): its job then runs in place
  *   passkey N                    a Bluetooth pairing waits for code N (the header shows it; -1 none)
  *   samples FILE                 the user sample bank from FILE (an image from tools/loom_samples.py build), as an
@@ -1275,6 +1279,51 @@ static int song_cmd(const char *cmd)
                 host_die("chance: no lane or room", w[5]);
         } else
             st->cond = (uint8_t)k;
+    } else if (!strcmp(cmd, "kvel")) {              /* kvel T PAT S SOUND VEL: a kit sound's own velocity on a step (as
+                                                     * held step + KNOB 2 with the sound picked; the step's own: none) */
+        step_t *st = step_or_die(pat_or_die(w[1], w[2]), w[3]);
+        int pt, sn, snd, v, l;
+        if (n < 6)
+            host_die("kvel T PAT S SOUND VEL", "");
+        t = atoi(w[1]) - 1, pt = atoi(w[2]) - 1, sn = atoi(w[3]) - 1, snd = atoi(w[4]) - 1, v = clampi(atoi(w[5]), 1, 127);
+        if (!host_kit(t) || snd < 0 || snd >= NDRUM || !kit_has(st, snd + 1))
+            host_die("kvel: a sound on a kit's step", w[4]);
+        l = lane_find(pats.lane, t, pt, (int)(LANE_VEL0 + (unsigned)snd));
+        if (v == st->vel) {
+            if (l >= 0)
+                pats.lane[l].val[sn] = LOCK_NONE;
+        } else {
+            if (l < 0)
+                l = lane_alloc(pats.lane, t, pt, (int)(LANE_VEL0 + (unsigned)snd));
+            if (l < 0)
+                host_die("kvel: the lanes are full", w[4]);
+            pats.lane[l].val[sn] = (uint8_t)v;
+        }
+    } else if (!strcmp(cmd, "loop")) {              /* loop T PAT FROM TO: the pattern's loop, steps FROM..TO (1-based;
+                                                     * 0 0: the whole pattern) */
+        tpat_t *tp = pat_or_die(w[1], w[2]);
+        if (n < 5)
+            host_die("loop T PAT FROM TO", "");
+        tp->lstart = (uint8_t)clampi(atoi(w[3]) - 1, 0, NSTEP - 1);
+        tp->lend = (uint8_t)clampi(atoi(w[4]), 0, NSTEP);
+    } else if (!strcmp(cmd, "patclear") || !strcmp(cmd, "stepclear")) {   /* patclear T PAT: its steps, locks and the
+                                                     * kit's own velocities, chances and tunes gone (its length and
+                                                     * settings kept); stepclear T PAT S: one step's */
+        tpat_t *tp = pat_or_die(w[1], w[2]);
+        const int one = cmd[0] == 's', pt = atoi(w[2]) - 1;
+        const int s0 = one ? (int)(step_or_die(tp, n > 3 ? w[3] : "") - tp->st) : 0, s1 = one ? s0 + 1 : NSTEP;
+        t = atoi(w[1]) - 1;
+        for (int s = s0; s < s1; s++)
+            memset(&tp->st[s], 0, sizeof tp->st[s]);
+        for (k = 0; k < NLANE; k++) {
+            lane_t *l = &pats.lane[k];
+            if (!l->used || l->trk != t || l->pat != pt)
+                continue;
+            if (one)
+                l->val[s0] = LOCK_NONE;
+            else
+                lane_clear(pats.lane, k);
+        }
     } else if (!strcmp(cmd, "nudge")) {
         step_t *st = step_or_die(pat_or_die(w[1], w[2]), w[3]);
         st->nudge = (int8_t)atoi(w[4]);
@@ -1383,6 +1432,140 @@ static int song_cmd(const char *cmd)
     } else
         return 0;
     return 1;
+}
+
+/* ---- projdump: the open project as JSON, for tools on the computer (StemLab's Ableton Live converter). The simulator
+ * only: nothing of it is in the firmware. Every fact as the project stores it (steps, not notes in time: the reader
+ * applies the sequencer's rules); numbers from 1 where the screen counts from 1 (tracks, patterns, steps, scenes, a
+ * kit's sounds) */
+static void dump_str(FILE *f, const char *s, int max)
+{
+    fputc('"', f);
+    for (int i = 0; i < max && s[i]; i++) {
+        unsigned char ch = (unsigned char)s[i];
+        if (ch == '"' || ch == '\\')
+            fprintf(f, "\\%c", ch);
+        else if (ch < 0x20 || ch > 0x7E)
+            fprintf(f, "\\u%04x", ch);
+        else
+            fputc(ch, f);
+    }
+    fputc('"', f);
+}
+static void dump_tricks(FILE *f, int cond, int comp, int cval, int comp2, int cval2)
+{
+    if (cond)
+        fprintf(f, ",\"cond\":%d", cond);
+    if (comp)
+        fprintf(f, ",\"comp\":[%d,%d]", comp, cval);
+    if (comp2)
+        fprintf(f, ",\"comp2\":[%d,%d]", comp2, cval2);
+}
+static void proj_dump(const char *path)
+{
+    static const char *const SC[NTS] = {"h", "1", "2", "3", "4", "5", "6", "8", "16"};
+    static const uint8_t HALVES[NTS] = {1, 2, 4, 6, 8, 10, 12, 16, 32};   /* (seq.c TS_HALVES: half sixteenths a step) */
+    static const uint8_t GM[NDRUM] = {36, 38, 42, 46, 39, 45, 50, 63, 70, 67, 75};   /* (seq.c GM_DRUM) */
+    char file[1024];
+    FILE *f;
+    int t, p, s, k, first;
+#ifndef PLAT_WEB
+    if (!strncmp(path, "out:", 4))                  /* ("out:NAME": NAME in the run's output directory) */
+        snprintf(file, sizeof file, "%s/%s", plat_host_dir, path + 4);
+    else
+#endif
+        snprintf(file, sizeof file, "%s", path);
+    if (!*path || !(f = fopen(file, "w")))
+        host_die("projdump: cannot write", path);
+    fprintf(f, "{\"loom8\":1,\"format\":%u,\"slot\":%d,\"tempo\":%.1f,\"groove\":\"%s\",\n", (unsigned)PROJ_FORMAT,
+            proj_slot < NPROJ ? proj_slot + 1 : 0, proj.tempo_x10 / 10.0, GR_NAME[proj.groove % NGROOVE]);
+    fprintf(f, "\"limits\":{\"tracks\":%d,\"patterns\":%d,\"steps\":%d,\"notes\":%d,\"sounds\":%d,\"scenes\":%d,\"song\":%d,"
+            "\"lanes\":%d},\n\"kit_notes\":[", NTRK, NPATT, NSTEP, SN, NDRUM, NSCENE, NSONG, NLANE);
+    for (k = 0; k < NDRUM; k++)
+        fprintf(f, "%s%d", k ? "," : "", GM[k]);
+    fprintf(f, "],\n\"tracks\":[\n");
+    for (t = 0; t < NTRK; t++) {
+        const int kit = host_kit(t);
+        fprintf(f, "{\"n\":%d,\"engine\":\"%s\",\"kit\":%s,\"kit_slot\":%d,\"name\":", t + 1,
+                EG_NAME[proj.trk[t].par[TP_ENGINE] % NENGINE], kit ? "true" : "false", kit ? kit_slot(t) : -1);
+        dump_str(f, proj.trk[t].name, NAME_LEN);
+        fprintf(f, ",\"patterns\":[\n");
+        for (p = 0; p < NPATT; p++) {
+            const tpat_t *tp = &pats.pat[t][p];
+            int from, to, locks = 0;
+            pat_loop(tp, &from, &to);
+            for (k = 0; k < NLANE; k++)
+                locks += pats.lane[k].used && pats.lane[k].trk == t && pats.lane[k].pat == p && !lane_is_note(pats.lane[k].param);
+            fprintf(f, " {\"n\":%d,\"steps\":%d,\"scale\":\"%s\",\"halves\":%d,\"loop\":[%d,%d],\"nlen\":%d,\"groove\":%d,"
+                    "\"locks\":%d,\"events\":[", p + 1, tp->len, SC[tp->scale < NTS ? tp->scale : TS_1],
+                    HALVES[tp->scale < NTS ? tp->scale : TS_1], from + 1, to, tp->nlen, tp->groove, locks);
+            first = 1;
+            for (s = 0; s < tp->len && s < NSTEP; s++) {
+                const step_t *st = &tp->st[s];
+                if (step_empty(st))
+                    continue;
+                fprintf(f, "%s\n  {\"step\":%d,\"vel\":%d,\"len\":%d,\"nudge\":%d", first ? "" : ",", s + 1,
+                        st->vel ? st->vel : 100, st->len ? step_len_q(st->len) : 0, st->nudge);
+                first = 0;
+                dump_tricks(f, st->cond, st->comp, st->cval, st->comp2, st->cval2);
+                if (kit) {
+                    int tune = step_tune(pats.lane, t, p, s), one = 1;
+                    if (tune)
+                        fprintf(f, ",\"tune\":%d", tune);
+                    fprintf(f, ",\"sounds\":[");
+                    for (k = 0; k < NDRUM; k++) {
+                        const hit_t *h;
+                        int v;
+                        if (!kit_has(st, k + 1))
+                            continue;
+                        fprintf(f, "%s{\"k\":%d", one ? "" : ",", k + 1);
+                        one = 0;
+                        if ((v = step_vel(pats.lane, t, p, s, k)) != 0)
+                            fprintf(f, ",\"vel\":%d", v);
+                        if ((h = step_hit(&pats, t, p, s, k)) != 0)
+                            dump_tricks(f, h->cond, h->comp, h->cval, h->comp2, h->cval2);
+                        fprintf(f, "}");
+                    }
+                    fprintf(f, "]}");
+                } else {
+                    int one = 1;
+                    fprintf(f, ",\"notes\":[");
+                    for (k = 0; k < SN; k++)
+                        if (st->note[k]) {
+                            fprintf(f, "%s%d", one ? "" : ",", st->note[k]);
+                            one = 0;
+                        }
+                    fprintf(f, "]}");
+                }
+            }
+            fprintf(f, "]}%s\n", p + 1 < NPATT ? "," : "");
+        }
+        fprintf(f, "]}%s\n", t + 1 < NTRK ? "," : "");
+    }
+    fprintf(f, "],\n\"scenes\":[");
+    first = 1;
+    for (s = 0; s < NSCENE; s++) {
+        const scene_t *sc = &pats.scene[s];
+        if (!sc->used)
+            continue;
+        fprintf(f, "%s\n {\"n\":%d,\"pats\":[", first ? "" : ",", s + 1);
+        first = 0;
+        for (t = 0; t < NTRK; t++)
+            fprintf(f, "%s%d", t ? "," : "", (sc->pat[t] < NPATT ? sc->pat[t] : 0) + 1);
+        fprintf(f, "],\"mute\":[");
+        for (t = 0; t < NTRK; t++)
+            fprintf(f, "%s%d", t ? "," : "", sc->mute >> t & 1);
+        fprintf(f, "],\"kmute\":[");
+        for (k = 0; k < NKITM; k++)
+            fprintf(f, "%s%u", k ? "," : "", (unsigned)sc->kmute[k]);
+        fprintf(f, "]}");
+    }
+    fprintf(f, "\n],\n\"song\":{\"loop\":%d,\"slots\":[", pats.song.loop);
+    for (k = 0; k < pats.song.len && k < NSONG; k++)
+        fprintf(f, "%s{\"scene\":%d,\"bars\":%d}", k ? "," : "", pats.song.slot[k].scene + 1, pats.song.slot[k].rep);
+    fprintf(f, "]}}\n");
+    fclose(f);
+    printf("projdump: %s\n", path);
 }
 
 int app_host_cmd(const char *cmd, const char *a, const char *b, const char *c, const char *d)
@@ -1592,7 +1775,11 @@ int app_host_cmd(const char *cmd, const char *a, const char *b, const char *c, c
         engine_brain_key(atoi(a), !strcmp(b, "on"));
         run_ms(1);
     } else if (!strcmp(cmd, "bpm"))
+    {
         set_tempo_x10((int)(atof(a) * 10.0 + 0.5));     /* the project's tempo (saved with it), as SELECT turns it */
+        seq.bpm = (float)proj.tempo_x10 * 0.1f;         /* at once: a projsave before the next block reads it back
+                                                         * (project.c save: the sequencer's tempo), as a load sets it */
+    }
     else if (!strcmp(cmd, "projnew"))              /* as Setup's NEW PROJECT */
         do_new_proj();
     else if (!strcmp(cmd, "ccreset"))              /* the CCs-out count from 0 (expect ccouts) */
@@ -1696,6 +1883,22 @@ int app_host_cmd(const char *cmd, const char *a, const char *b, const char *c, c
         }
         printf("projsave: slot %d \"%.*s\", %d %% of the slot\n", slot + 1, NAME_LEN, proj.name, project_mem_pct());
     }
+    else if (!strcmp(cmd, "projopen")) {           /* projopen SLOT: the project in slot 1..3 opened (as Setup's LOAD) */
+        int slot = atoi(a) - 1;
+        if (slot < 0 || slot >= NPROJ || !project_exists(slot)) {
+            printf("projopen: no project in slot %s\n", a);
+            exit(2);
+        }
+        ui.ask_arg = (uint8_t)slot;
+        do_load_proj();
+        if (proj_slot != slot) {
+            printf("projopen: slot %s not opened\n", a);
+            exit(2);
+        }
+        printf("projopen: slot %d\n", slot + 1);
+    }
+    else if (!strcmp(cmd, "projdump"))             /* projdump FILE: the open project read out as JSON (the converter's) */
+        proj_dump(a);
     else if (!strcmp(cmd, "cores"))
         plat_cpu2_set(atoi(a));
     else
